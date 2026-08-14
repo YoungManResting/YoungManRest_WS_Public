@@ -1,8 +1,7 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
-
 import { Server } from "@hocuspocus/server";
 import { Doc, encodeStateAsUpdate } from "yjs";
 
+import { parseResourceName, resourceName, verifyToken } from "./auth.js";
 import { markdownToYDoc, yDocToMarkdown } from "./markdown.js";
 
 const port = Number(process.env.PORT ?? 1234);
@@ -16,19 +15,20 @@ const server = new Server({
   debounce: 2_000,
   maxDebounce: 10_000,
 
-  async onAuthenticate({ documentName, token }) {
-    const claims = verifyToken(token);
+  async onAuthenticate({ connectionConfig, documentName, token }) {
+    const claims = verifyToken(token, tokenSecret);
 
-    if (documentName !== `document-${claims.documentId}`) {
+    if (documentName !== resourceName(claims)) {
       throw new Error("Document access denied");
     }
 
+    connectionConfig.readOnly = claims.access === "read";
     return claims;
   },
 
   async onLoadDocument({ documentName }) {
-    const documentId = parseDocumentId(documentName);
-    const response = await backendRequest(`/api/internal/collaboration/documents/${documentId}`);
+    const resource = parseResourceName(documentName);
+    const response = await backendRequest(resourcePath(resource));
     const snapshot = await response.json();
     documentNames.set(documentName, snapshot.name);
 
@@ -36,84 +36,57 @@ const server = new Server({
       return Uint8Array.from(Buffer.from(snapshot.state, "base64"));
     }
 
-    const document = createInitialDocument(snapshot);
-    await storeDocument(documentId, document, snapshot.name);
+    const document = createInitialDocument(resource, snapshot);
+    await storeDocument(resource, document, snapshot.name);
     return document;
   },
 
   async onStoreDocument({ document, documentName }) {
-    const documentId = parseDocumentId(documentName);
-    const name = documentNames.get(documentName) ?? await loadDocumentName(documentId);
-    await storeDocument(documentId, document, name);
+    const resource = parseResourceName(documentName);
+    const name = documentNames.get(documentName) ?? await loadDocumentName(resource);
+    await storeDocument(resource, document, name);
+  },
+
+  async afterUnloadDocument({ documentName }) {
+    documentNames.delete(documentName);
   },
 });
 
 await server.listen();
 
-function createInitialDocument({ name, content }) {
-  if (name === "README.md") return markdownToYDoc(content);
+function createInitialDocument(resource, { name, content }) {
+  if (resource.resourceType === "document" && name === "README.md") {
+    return markdownToYDoc(content);
+  }
 
   const document = new Doc();
   document.getText("content").insert(0, content);
   return document;
 }
 
-async function loadDocumentName(documentId) {
-  const response = await backendRequest(`/api/internal/collaboration/documents/${documentId}`);
+async function loadDocumentName(resource) {
+  const response = await backendRequest(resourcePath(resource));
   const { name } = await response.json();
   return name;
 }
 
-async function storeDocument(documentId, document, name) {
+async function storeDocument(resource, document, name) {
   const state = Buffer.from(encodeStateAsUpdate(document)).toString("base64");
-  const content = name === "README.md"
+  const content = resource.resourceType === "document" && name === "README.md"
     ? yDocToMarkdown(document)
     : document.getText("content").toString();
 
-  await backendRequest(`/api/internal/collaboration/documents/${documentId}`, {
+  await backendRequest(resourcePath(resource), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ state, content }),
   });
 }
 
-function verifyToken(token) {
-  const [payload, providedSignature, extra] = token.split(".");
-  if (!payload || !providedSignature || extra) throw new Error("Invalid token");
-
-  const expectedSignature = createHmac("sha256", tokenSecret).update(payload).digest();
-  const actualSignature = Buffer.from(providedSignature, "base64url");
-  if (
-    actualSignature.length !== expectedSignature.length ||
-    !timingSafeEqual(actualSignature, expectedSignature)
-  ) {
-    throw new Error("Invalid token");
-  }
-
-  const [userId, studyGroupId, documentId, expiresAt, extraClaim] = Buffer.from(
-    payload,
-    "base64url",
-  )
-    .toString("utf8")
-    .split(":")
-    .map(Number);
-
-  if (
-    extraClaim !== undefined ||
-    ![userId, studyGroupId, documentId, expiresAt].every(Number.isSafeInteger) ||
-    expiresAt < Math.floor(Date.now() / 1000)
-  ) {
-    throw new Error("Expired or invalid token");
-  }
-
-  return { userId, studyGroupId, documentId };
-}
-
-function parseDocumentId(documentName) {
-  const match = /^document-(\d+)$/.exec(documentName);
-  const documentId = match ? Number(match[1]) : Number.NaN;
-  if (!Number.isSafeInteger(documentId)) throw new Error("Invalid document name");
-  return documentId;
+function resourcePath({ resourceType, resourceId }) {
+  return resourceType === "document"
+    ? `/api/internal/collaboration/documents/${resourceId}`
+    : `/api/internal/collaboration/source-codes/${resourceId}`;
 }
 
 async function backendRequest(path, init = {}) {
