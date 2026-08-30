@@ -35,6 +35,16 @@ test("parses only supported canonical resource names", () => {
   assert.throws(() => parseResourceName("source-0"));
 });
 
+test("supports the isolated source-code comment room", () => {
+  const claims = verifyToken(sign("7:11:source-comment:23:write:200"), secret, 100);
+
+  assert.equal(resourceName(claims), "source-comment-23");
+  assert.deepEqual(parseResourceName("source-comment-23"), {
+    resourceType: "source-comment",
+    resourceId: 23,
+  });
+});
+
 function sign(claims) {
   const payload = Buffer.from(claims).toString("base64url");
   const signature = createHmac("sha256", secret).update(payload).digest("base64url");

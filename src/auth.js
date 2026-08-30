@@ -27,7 +27,7 @@ export function verifyToken(token, secret, now = Math.floor(Date.now() / 1000)) 
     userId <= 0 ||
     studyGroupId <= 0 ||
     resourceId <= 0 ||
-    !["document", "source"].includes(resourceType) ||
+    !["document", "source", "source-comment"].includes(resourceType) ||
     !["read", "write"].includes(access) ||
     expiresAt < now
   ) {
@@ -38,7 +38,7 @@ export function verifyToken(token, secret, now = Math.floor(Date.now() / 1000)) 
 }
 
 export function parseResourceName(documentName) {
-  const match = /^(document|source)-(\d+)$/.exec(documentName);
+  const match = /^(document|source|source-comment)-(\d+)$/.exec(documentName);
   const resourceId = match ? Number(match[2]) : Number.NaN;
   if (!Number.isSafeInteger(resourceId) || resourceId <= 0) {
     throw new Error("Invalid document name");

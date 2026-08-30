@@ -28,6 +28,9 @@ const server = new Server({
 
   async onLoadDocument({ documentName }) {
     const resource = parseResourceName(documentName);
+    if (resource.resourceType === "source-comment") {
+      return new Doc();
+    }
     const response = await backendRequest(resourcePath(resource));
     const snapshot = await response.json();
     documentNames.set(documentName, snapshot.name);
@@ -43,12 +46,38 @@ const server = new Server({
 
   async onStoreDocument({ document, documentName }) {
     const resource = parseResourceName(documentName);
+    if (resource.resourceType === "source-comment") {
+      return;
+    }
     const name = documentNames.get(documentName) ?? await loadDocumentName(resource);
-    await storeDocument(resource, document, name);
+    const result = await storeDocument(resource, document, name);
+    if (result.sourceCodesChanged) {
+      document.broadcastStateless(JSON.stringify({ type: "source-codes-synced" }));
+    }
   },
 
   async afterUnloadDocument({ documentName }) {
     documentNames.delete(documentName);
+  },
+
+  async onStateless({ connection, document, documentName, payload }) {
+    const resource = parseResourceName(documentName);
+    if (resource.resourceType !== "source-comment") {
+      return;
+    }
+
+    const event = parseCommentEvent(payload);
+    const claims = connection.context;
+    if (!claims || claims.resourceType !== "source-comment") {
+      throw new Error("Comment event access denied");
+    }
+
+    const response = await backendRequest(
+      `/api/internal/collaboration/source-codes/${resource.resourceId}/comments/${event.commentId}`,
+      { headers: { "X-Collaboration-User-Id": String(claims.userId) } },
+    );
+    const comment = await response.json();
+    document.broadcastStateless(JSON.stringify({ type: "comment-created", comment }));
   },
 });
 
@@ -76,17 +105,38 @@ async function storeDocument(resource, document, name) {
     ? yDocToMarkdown(document)
     : document.getText("content").toString();
 
-  await backendRequest(resourcePath(resource), {
+  const response = await backendRequest(resourcePath(resource), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ state, content }),
   });
+  return resource.resourceType === "document" ? response.json() : {};
 }
 
 function resourcePath({ resourceType, resourceId }) {
   return resourceType === "document"
     ? `/api/internal/collaboration/documents/${resourceId}`
     : `/api/internal/collaboration/source-codes/${resourceId}`;
+}
+
+function parseCommentEvent(payload) {
+  let event;
+  try {
+    event = JSON.parse(payload);
+  } catch {
+    throw new Error("Invalid comment event");
+  }
+
+  if (
+    !event ||
+    event.type !== "comment-created" ||
+    !Number.isSafeInteger(event.commentId) ||
+    event.commentId <= 0
+  ) {
+    throw new Error("Invalid comment event");
+  }
+
+  return event;
 }
 
 async function backendRequest(path, init = {}) {
