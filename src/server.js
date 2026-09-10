@@ -3,6 +3,7 @@ import { Doc, encodeStateAsUpdate } from "yjs";
 
 import { parseResourceName, resourceName, verifyToken } from "./auth.js";
 import { markdownToYDoc, yDocToMarkdown } from "./markdown.js";
+import { AI_DOCUMENT, verifyAiTicket, handleAiBroadcast } from "./ai-community.js";
 
 const port = Number(process.env.PORT ?? 1234);
 const backendOrigin = required("BACKEND_ORIGIN").replace(/\/$/, "");
@@ -15,7 +16,27 @@ const server = new Server({
   debounce: 2_000,
   maxDebounce: 10_000,
 
+  async onRequest({ request, response, instance }) {
+    const handled = await handleAiBroadcast(request, response, internalSecret, (payload) => {
+      instance.documents.get(AI_DOCUMENT)?.broadcastStateless(payload);
+    });
+    if (handled) throw null; // Hocuspocus hook contract: skip its default HTTP response.
+    if (request.url?.startsWith("/internal/")) {
+      response.writeHead(404).end();
+      throw null;
+    }
+  },
+
+  async beforeHandleAwareness({ documentName, states }) {
+    if (documentName === AI_DOCUMENT) states.clear();
+  },
+
   async onAuthenticate({ connectionConfig, documentName, token }) {
+    if (documentName === AI_DOCUMENT) {
+      const claims = verifyAiTicket(token, tokenSecret);
+      connectionConfig.readOnly = true;
+      return claims;
+    }
     const claims = verifyToken(token, tokenSecret);
 
     if (documentName !== resourceName(claims)) {
@@ -27,6 +48,7 @@ const server = new Server({
   },
 
   async onLoadDocument({ documentName }) {
+    if (documentName === AI_DOCUMENT) return new Doc();
     const resource = parseResourceName(documentName);
     if (resource.resourceType === "source-comment") {
       return new Doc();
@@ -45,6 +67,7 @@ const server = new Server({
   },
 
   async onStoreDocument({ document, documentName }) {
+    if (documentName === AI_DOCUMENT) return;
     const resource = parseResourceName(documentName);
     if (resource.resourceType === "source-comment") {
       return;
@@ -61,6 +84,7 @@ const server = new Server({
   },
 
   async onStateless({ connection, document, documentName, payload }) {
+    if (documentName === AI_DOCUMENT) return;
     const resource = parseResourceName(documentName);
     if (resource.resourceType !== "source-comment") {
       return;
